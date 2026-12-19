@@ -11,16 +11,46 @@ defmodule Lmml.Bundle do
       (`foo.lmmlz` contains `foo.lmml`), plus whatever other entries its
       `@name.ext` references point at.
 
-  `open/1` detects which form a file is by sniffing its content (the zip
+  `open/2` detects which form a file is by sniffing its content (the zip
   local-file-header magic bytes), not by trusting its extension, and
   either way returns a `Bundle` exposing the exact same API: `narrative/1`,
-  `embeds/1`, `embed/2`, `entries/1`.
+  `embeds/1`, `embed/2`, `entries/1`. `load/3` does the same for bytes
+  already in memory, which is how a host that receives an archive over
+  the network (rather than from its own disk) opens it.
+
+  ## Opening untrusted archives
+
+  A zip archive is untrusted input. Before any entry is inflated, `load/3`
+  reads the archive's central directory and rejects it when:
+
+    - an entry name could escape the bundle root or is ambiguous -- see
+      `validate_entry_names/1`;
+    - two entries would collide once names are Unicode-normalized and
+      case-folded (`{:duplicate_entry, name}`);
+    - an entry is not a regular file -- a directory, symlink or device
+      entry (`{:non_regular_entry, name}`);
+    - the declared sizes, entry count, name lengths or compression ratios
+      exceed the `Lmml.Archive.Policy` in effect (`:policy` option,
+      default `Lmml.Archive.Policy.default/0`).
+
+  Actual sizes are checked after inflation. This check does not cap peak
+  memory during decompression.
+
+  Nothing in this module ever dereferences a URI or reads a file other
+  than the one path handed to `open/2`: an external reference resolves
+  against the archive's own entries or not at all.
   """
 
+  alias Lmml.Archive.Policy
+  alias Lmml.Archive.UnixTypes
   alias Lmml.Document
   alias Lmml.Embed
   alias Lmml.Manifest
   alias Lmml.Settings
+
+  require Record
+
+  Record.defrecordp(:file_info, Record.extract(:file_info, from_lib: "kernel/include/file.hrl"))
 
   @enforce_keys [:kind, :name, :narrative, :document, :entries]
   defstruct [:kind, :name, :narrative, :document, :entries]
@@ -46,6 +76,16 @@ defmodule Lmml.Bundle do
 
   @reserved_settings_names ["settings.yaml", "settings.yml", "settings.json"]
 
+  @typedoc "Options accepted by `open/2` and `load/3`."
+  @type load_opts :: [policy: Policy.t() | keyword(), validate: boolean()]
+
+  # Every archive `to_binary/2` produces carries this timestamp on every
+  # entry (the earliest instant the zip format can represent), so the same
+  # bundle always yields the same bytes and a digest over the archive is
+  # meaningful. Real modification times belong in a manifest, not in
+  # container metadata a reader cannot verify.
+  @fixed_mtime {{1980, 1, 1}, {0, 0, 0}}
+
   # ---------------------------------------------------------------------
   # Opening from disk
   # ---------------------------------------------------------------------
@@ -63,12 +103,7 @@ defmodule Lmml.Bundle do
   def open(path, opts \\ [])
 
   def open(path, opts) when is_binary(path) and is_list(opts) do
-    validate? = Keyword.get(opts, :validate, true)
-
-    with {:ok, content} <- File.read(path),
-         {:ok, bundle} <- decode_content(path, content) do
-      maybe_validate(bundle, validate?)
-    end
+    with {:ok, content} <- File.read(path), do: load(path, content, opts)
   end
 
   def open(_invalid, _opts), do: {:error, :invalid_input}
@@ -82,12 +117,28 @@ defmodule Lmml.Bundle do
     end
   end
 
-  defp decode_content(path, content) do
+  @doc """
+  Read a bundle from memory using the same options as `open/2`.
+  The name determines the expected narrative entry. Diagnostic reads with
+  `validate: false` still apply all archive admission checks.
+  """
+  @spec load(String.t(), binary(), load_opts()) :: {:ok, t()} | {:error, term()}
+  def load(name, content, opts \\ [])
+
+  def load(name, content, opts) when is_binary(name) and is_binary(content) and is_list(opts) do
+    with {:ok, bundle} <- decode_content(name, content, opts) do
+      maybe_validate(bundle, Keyword.get(opts, :validate, true))
+    end
+  end
+
+  def load(_, _, _), do: {:error, :invalid_input}
+
+  defp decode_content(path, content, opts) do
     name = path |> Path.basename() |> narrative_name_for()
 
     cond do
       zip_content?(content) ->
-        open_zip(name, content)
+        open_zip(name, content, Policy.new(Keyword.get(opts, :policy, [])))
 
       String.ends_with?(String.downcase(path), ".lmmlz") ->
         {:error, {:invalid_zip, :not_a_zip_archive}}
@@ -108,10 +159,11 @@ defmodule Lmml.Bundle do
     end
   end
 
-  defp open_zip(name, content) do
-    with :ok <- validate_zip_table(content),
+  defp open_zip(name, content, policy) do
+    with {:ok, table} <- read_table(content),
+         :ok <- validate_table(table, content, policy),
          {:ok, raw_entries} <- unzip(content),
-         :ok <- validate_entry_names(Map.keys(raw_entries)),
+         :ok <- validate_sizes(raw_entries, table),
          {:ok, narrative} <- fetch_narrative(raw_entries, name),
          {:ok, document} <- Document.parse(narrative, validate: false) do
       entries = Map.delete(raw_entries, name)
@@ -127,33 +179,45 @@ defmodule Lmml.Bundle do
     end
   end
 
-  # Inspects the archive's central-directory entry names *before* any
-  # in-memory extraction happens, so a hostile archive that tries to
-  # escape the bundle root (an absolute path, a `..` segment, or a
-  # backslash) is rejected with a clean `{:error, {:unsafe_entry, ...}}`
-  # rather than being silently sanitized down to a bare basename by
-  # `:zip.unzip/2` (which does collapse such names, but only with a
-  # side-channel warning log the caller never sees). This is the same
-  # defense `validate_entry_names/1` provides for entries that never go
-  # through `:zip` at all (see `new_zip/3`); here it runs against the
-  # archive's own table *before* extraction.
-  defp validate_zip_table(content) do
+  # Reads the archive's central directory into `{name, file_info,
+  # compressed_size}` triples, keeping only real file entries (`:zip.table/1`
+  # also yields a leading `{:zip_comment, ...}` tuple).
+  defp read_table(content) do
     case :zip.table(content) do
       {:ok, table} ->
-        names = table |> Enum.map(&entry_name/1) |> Enum.reject(&is_nil/1)
-        validate_entry_names(names)
+        {:ok,
+         for {:zip_file, name, info, _comment, _offset, compressed_size} <- table do
+           {to_string(name), info, compressed_size}
+         end}
 
       {:error, reason} ->
         {:error, {:invalid_zip, reason}}
     end
   end
 
-  # `:zip.table/1` returns a list whose elements are `{:zip_file, name,
-  # info, comment, offset, csize}` tuples (one per entry) plus a leading
-  # `{:zip_comment, comment}` tuple. We keep only the real file entries and
-  # take each one's filename (element 2).
-  defp entry_name({:zip_file, name, _info, _comment, _offset, _csize}), do: to_string(name)
-  defp entry_name(_non_file_entry), do: nil
+  # Every check here runs against the central directory alone, *before*
+  # `:zip.unzip/2` inflates a single entry: name safety, duplicate and
+  # non-regular entries, then the resource policy.
+  defp validate_table(table, content, policy) do
+    names = Enum.map(table, fn {name, _info, _csize} -> name end)
+
+    with :ok <- validate_entry_names(names),
+         :ok <- validate_regular(table),
+         :ok <- UnixTypes.check(content, table) do
+      Policy.check_table(policy, Enum.map(table, &table_entry/1))
+    end
+  end
+
+  defp validate_regular(table) do
+    case Enum.find(table, fn {_name, info, _csize} -> file_info(info, :type) != :regular end) do
+      nil -> :ok
+      {name, _info, _csize} -> {:error, {:non_regular_entry, name}}
+    end
+  end
+
+  defp table_entry({name, info, compressed_size}) do
+    %{name: name, size: file_info(info, :size), compressed_size: compressed_size}
+  end
 
   defp unzip(content) do
     case :zip.unzip(content, [:memory]) do
@@ -163,6 +227,18 @@ defmodule Lmml.Bundle do
       {:error, reason} ->
         {:error, {:invalid_zip, reason}}
     end
+  end
+
+  # The directory's declared sizes are what the policy was checked against;
+  # an entry that inflates to a different size lied, and is rejected so a
+  # forged header cannot smuggle more bytes past the limit than declared.
+  defp validate_sizes(entries, table) do
+    Enum.reduce_while(table, :ok, fn {name, info, _csize}, :ok ->
+      case Map.fetch(entries, name) do
+        {:ok, data} when byte_size(data) == file_info(info, :size) -> {:cont, :ok}
+        _mismatch_or_missing -> {:halt, {:error, {:size_mismatch, name}}}
+      end
+    end)
   end
 
   defp fetch_narrative(entries, name) do
@@ -247,8 +323,78 @@ defmodule Lmml.Bundle do
   def new_zip(_name, _narrative, _entries, _opts), do: {:error, :invalid_input}
 
   # ---------------------------------------------------------------------
-  # Writing to disk
+  # Serializing and writing
   # ---------------------------------------------------------------------
+
+  @doc """
+  Serializes a `:zip` bundle into the bytes of an `.lmmlz` archive,
+  without touching disk.
+
+  The output is deterministic: entries are written in byte order of their
+  names and every entry carries the same fixed timestamp, so serializing
+  the same bundle twice yields identical bytes and a digest over the
+  archive identifies its content. `name` overrides the narrative entry's
+  name (normalized like `load/3`'s); it defaults to the bundle's own.
+
+  Returns `{:error, :not_a_zip_bundle}` for a `:text` bundle -- a bare
+  narrative's bytes are simply `narrative/1`.
+  """
+  @spec to_binary(t(), String.t() | nil) :: {:ok, binary()} | {:error, term()}
+  def to_binary(bundle, name \\ nil)
+
+  def to_binary(%__MODULE__{kind: :zip} = bundle, name) do
+    case validate(bundle) do
+      :ok -> serialize(bundle, name || bundle.name)
+      {:error, issues} -> {:error, {:invalid_bundle, issues}}
+    end
+  end
+
+  def to_binary(%__MODULE__{kind: :text}, _name), do: {:error, :not_a_zip_bundle}
+
+  defp serialize(%__MODULE__{narrative: narrative, entries: entries}, name) do
+    normalized = narrative_name_for(name)
+
+    with :ok <- validate_bundle_name(name, normalized),
+         :ok <- validate_entry_names([normalized | Map.keys(entries)]) do
+      create_zip(normalized, narrative, entries)
+    end
+  end
+
+  defp create_zip(narrative_name, narrative, entries) do
+    file_entries =
+      [{narrative_name, narrative} | Map.to_list(entries)]
+      |> Enum.sort_by(fn {entry_name, _data} -> entry_name end)
+      |> Enum.map(fn {entry_name, data} ->
+        {String.to_charlist(entry_name), data, fixed_file_info(byte_size(data))}
+      end)
+
+    # Do not let host time-zone conversions, uid/gid fields or OTP's list
+    # of already-compressed extensions influence the serialized archive.
+    options = [:memory, {:compress, :all}, {:uncompress, []}, {:extra, []}]
+
+    case :zip.create(String.to_charlist(narrative_name <> "z"), file_entries, options) do
+      {:ok, {_name, binary}} -> {:ok, binary}
+      {:error, reason} -> {:error, {:zip_create_failed, reason}}
+    end
+  end
+
+  defp fixed_file_info(size) do
+    file_info(
+      size: size,
+      type: :regular,
+      access: :read_write,
+      atime: @fixed_mtime,
+      mtime: @fixed_mtime,
+      ctime: @fixed_mtime,
+      mode: 0o644,
+      links: 1,
+      major_device: 0,
+      minor_device: 0,
+      inode: 0,
+      uid: 0,
+      gid: 0
+    )
+  end
 
   @doc """
   Persists a bundle to disk in its *current* form (text stays text, zip
@@ -269,19 +415,11 @@ defmodule Lmml.Bundle do
     File.write!(path, narrative)
   end
 
-  def write!(%__MODULE__{kind: :zip, narrative: narrative, entries: entries} = bundle, path, opts) do
+  def write!(%__MODULE__{kind: :zip} = bundle, path, opts) do
     ensure_writable!(bundle, opts)
-    name = path |> Path.basename() |> narrative_name_for()
 
-    if Map.has_key?(entries, name) do
-      raise "Failed to write .lmmlz archive to #{path}: entry #{inspect(name)} collides with narrative entry"
-    end
-
-    file_entries =
-      [{String.to_charlist(name), narrative} | Enum.map(entries, &to_charlist_entry/1)]
-
-    case :zip.create(String.to_charlist(path), file_entries) do
-      {:ok, _} -> :ok
+    case serialize(bundle, Path.basename(path)) do
+      {:ok, bytes} -> File.write!(path, bytes)
       {:error, reason} -> raise "Failed to write .lmmlz archive to #{path}: #{inspect(reason)}"
     end
   end
@@ -294,8 +432,6 @@ defmodule Lmml.Bundle do
       end
     end
   end
-
-  defp to_charlist_entry({entry_name, data}), do: {String.to_charlist(entry_name), data}
 
   # ---------------------------------------------------------------------
   # Uniform accessors
@@ -553,14 +689,50 @@ defmodule Lmml.Bundle do
   zip archive (every entry it contains) and when resolving a single reference
   at read time.
   """
-  @spec validate_entry_names([String.t()]) :: :ok | {:error, {:unsafe_entry, String.t()}}
+  @spec validate_entry_names([String.t()]) ::
+          :ok | {:error, {:unsafe_entry | :ambiguous_entry_name | :duplicate_entry, String.t()}}
   def validate_entry_names(names) do
-    case Enum.find(names, &(not safe_entry_name?(&1))) do
-      nil -> :ok
-      unsafe -> {:error, {:unsafe_entry, unsafe}}
+    with :ok <- each_name_valid(names) do
+      duplicates(names)
     end
   end
 
-  @spec safe_entry_name?(String.t()) :: boolean()
-  defp safe_entry_name?(name), do: Embed.valid_name?(name)
+  defp each_name_valid(names) do
+    Enum.reduce_while(names, :ok, fn name, :ok ->
+      cond do
+        not is_binary(name) -> {:halt, {:error, {:unsafe_entry, name}}}
+        not unambiguous_entry_name?(name) -> {:halt, {:error, {:ambiguous_entry_name, name}}}
+        not Embed.valid_name?(name) -> {:halt, {:error, {:unsafe_entry, name}}}
+        true -> {:cont, :ok}
+      end
+    end)
+  end
+
+  defp duplicates(names) do
+    names
+    |> Enum.reduce_while(MapSet.new(), fn name, seen ->
+      folded = String.downcase(name)
+
+      if MapSet.member?(seen, folded),
+        do: {:halt, {:duplicate, name}},
+        else: {:cont, MapSet.put(seen, folded)}
+    end)
+    |> case do
+      {:duplicate, name} -> {:error, {:duplicate_entry, name}}
+      _seen -> :ok
+    end
+  end
+
+  @spec unambiguous_entry_name?(String.t()) :: boolean()
+  defp unambiguous_entry_name?(name) do
+    String.valid?(name) and
+      not control_characters?(name) and
+      String.normalize(name, :nfc) == name
+  end
+
+  defp control_characters?(name) do
+    name
+    |> String.to_charlist()
+    |> Enum.any?(&(&1 < 0x20 or &1 == 0x7F))
+  end
 end
