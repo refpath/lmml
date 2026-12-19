@@ -64,6 +64,7 @@ defmodule Lmml.Pack do
 
   alias Lmml.Bundle
   alias Lmml.Embed
+  alias Lmml.Manifest
 
   @doc """
   Externalizes every inline embed in `bundle` into a real zip entry,
@@ -74,9 +75,8 @@ defmodule Lmml.Pack do
   narrative text, with its bytes resolved against `bundle` itself and
   copied into the result's entries when possible -- this is what makes
   packing an already-`:zip` bundle a safe, idempotent merge rather than
-  a lossy re-creation. A reference that isn't resolvable in the source
-  bundle (a dangling `@name.ext` in a bare `.lmml`) is left dangling in
-  the result too, since there is nothing to carry forward for it.
+  a lossy re-creation. A reserved `manifest.json` entry travels with the
+  bundle even when no prose references it. Unresolved references fail validation.
 
   Fails with `{:error, {:conflicting_embed, name}}` when the same embed
   name appears both inline (`@@@name ... @@@`) *and* as an external
@@ -127,9 +127,10 @@ defmodule Lmml.Pack do
 
   def inline(%Bundle{} = bundle, name) when is_nil(name) or is_binary(name) do
     with :ok <- validate_input(bundle),
-         {:ok, resolved} <- resolve_external(bundle) do
+         {:ok, resolved} <- resolve_external(bundle),
+         {:ok, extra} <- implicit_manifest(bundle) do
       narrative = substitute_references(Bundle.narrative(bundle), bundle, resolved)
-      Bundle.new_text(name || Bundle.name(bundle), narrative)
+      Bundle.new_text(name || Bundle.name(bundle), narrative <> extra)
     end
   end
 
@@ -190,7 +191,7 @@ defmodule Lmml.Pack do
     bundle
     |> Bundle.embeds()
     |> Enum.uniq_by(& &1.name)
-    |> Enum.reduce(%{}, fn embed, acc ->
+    |> Enum.reduce(Map.take(bundle.entries, [Manifest.name()]), fn embed, acc ->
       case Bundle.embed(bundle, embed.name) do
         {:ok, content} -> Map.put(acc, embed.name, content)
         {:error, _reason} -> acc
@@ -201,6 +202,20 @@ defmodule Lmml.Pack do
   # ---------------------------------------------------------------------
   # inline/2 helpers
   # ---------------------------------------------------------------------
+
+  # An explicit reference already travels through the ordinary substitution path.
+  defp implicit_manifest(bundle) do
+    name = Manifest.name()
+
+    with {:ok, bytes} <- Map.fetch(bundle.entries, name),
+         false <- Enum.any?(Bundle.embeds(bundle), &(&1.name == name)),
+         :ok <- ensure_inlinable(bytes) do
+      {:ok, "\n\n" <> appended_blocks([{name, bytes}])}
+    else
+      {:error, reason} -> {:error, {name, reason}}
+      _ -> {:ok, ""}
+    end
+  end
 
   defp resolve_external(bundle) do
     bundle

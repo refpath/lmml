@@ -584,7 +584,7 @@ defmodule Lmml.Bundle do
 
     entries
     |> Map.keys()
-    |> Enum.reject(&MapSet.member?(referenced, &1))
+    |> Enum.reject(&(&1 == Manifest.name() or MapSet.member?(referenced, &1)))
     |> Enum.map(&{:orphaned_entry, &1})
   end
 
