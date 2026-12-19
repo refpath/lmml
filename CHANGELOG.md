@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Open archives in memory with `Lmml.load/3` and serialize them deterministically with `Lmml.to_binary/2`. Archive policy checks cover declared sizes, counts, compression ratios, entry names and Unix file types.
+- Attach versioned manifests with content digests, tool events and application extensions. Both packing and inlining preserve an attached manifest.
+- Verify bundle contents offline with `mix lmml.verify`.
+- Read optional turn IDs and trust annotations outside embeds and code fences.
+
+### Changed
+
+- Archive readers reject duplicate names including case-insensitive collisions. The existing ASCII embed grammar still applies.
+- Archive writers use sorted entries and a fixed timestamp.
+
+### Other additions
+
 - **Top-level façade** (`Lmml`) -- Added convenience delegators (`Lmml.open/1`, `open!/1`, `resolve/1`, `resolve!/1`, `render/2`, `to_md/2`, `validate/1`, `pack/2`, `pack!/2`, `inline/2`, `inline!/2`, `segment/2`, `render_turns/2`, `settings/2`, `manifest/1`, `embeds/1`, `narrative/1`).
 - **Turn-level / multi-message segmentation** (`Lmml.Narrative.Segment`) -- Splits a narrative into role-labeled messages (`:user`, `:assistant`, `:system`, `:tool`, `:context`), assigning embeds to their respective turns and mapping to API message structures.
 - **Typed project settings** (`Lmml.Settings`) -- Structured helper for loading `settings.yaml` / `settings.json` embeds, featuring a built-in YAML-subset parser.
