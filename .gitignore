@@ -37,3 +37,4 @@ lmml-*.tar
 /.ragex
 /.dsh
 
+.DS_Store
